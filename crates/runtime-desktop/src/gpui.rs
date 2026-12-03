@@ -2124,6 +2124,7 @@ const DESKTOP_FULL: &[&str] = &[
    "message-latency",
    "message-logger",
    "no-profile-themes",
+   "no-f1",
    "no-reply-mention",
    "spoiler-mode",
    "text-replace",
