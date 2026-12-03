@@ -893,6 +893,7 @@ impl Platform for Desktop {
             Hold::QuickReactions(count)
          },
          Tweak::QuickReactions(_) => return Err(UiRefusal::Failed),
+         Tweak::NoF1 => Hold::NoF1,
          Tweak::NoHaptics => return Err(UiRefusal::NotOnThisPlatform),
       };
       holds::take(plugin, hold)
