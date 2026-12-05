@@ -152,6 +152,7 @@ names! {
       AccountActions = "account-actions",
       HeaderActions = "header-actions",
       ServerList = "server-list",
+      GifPicker = "gif-picker",
       SettingsPage = "settings-page",
    }
 }

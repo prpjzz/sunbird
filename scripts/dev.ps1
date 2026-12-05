@@ -18,6 +18,7 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 .\scripts\dev.ps1 -Desktop -Events MESSAGE  # Gateway events, Discord's API requests and native hook hits on desktop
 .\scripts\dev.ps1 -Desktop -Eval "phoenix.native.strings('MESSAGE_CREATE')"
 .\scripts\dev.ps1 -Sigscan strings "some text"   # Offline Discord.exe lookups: check, strings, refs, dis
+.\scripts\dev.ps1 -Pr 470             # Run a PR's CI-built Windows loader in Desktop Phoenix (no local build)
 #>
 [CmdletBinding()]
 param(
@@ -38,6 +39,7 @@ param(
    [switch]$Tree,
    [switch]$Clear,
    [switch]$Sigscan,
+   [int]$Pr,
    [Parameter(Position = 0)]
    [string]$Arg,
    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
@@ -128,7 +130,9 @@ if ($Sigscan) {
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   $exe = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\Discord.exe"
+   # Package 2.0.2 renamed the executable; the newer one wins when both are there.
+   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe |
+      Sort-Object { $_.VersionInfo.FileVersionRaw }, Name | Select-Object -Last 1 -ExpandProperty FullName
    $sigscanArgs = @($exe)
    if ($Arg) { $sigscanArgs += $Arg }
    if ($Rest) { $sigscanArgs += $Rest }
@@ -177,6 +181,32 @@ if ($HotReload) {
    exit 0
 }
 
+# A PR's loader and injector from the Windows CI job, run with the installed
+# plugins. Only the run for the PR's current head counts, so a push after review
+# can't swap in a binary nobody read.
+if ($Pr) {
+   $repo = "sunbird-tools/sunbird"
+   $head = gh pr view $Pr --repo $repo --json headRefOid -q .headRefOid
+   if (-not $head) { throw "PR $Pr not found" }
+   $run = gh run list --repo $repo --workflow ci.yml --commit $head --limit 1 --json databaseId -q ".[0].databaseId"
+   if (-not $run) { throw "no CI run for $head yet (a fork's first run may need approval)" }
+   # One folder per run: a run's artifact never changes, and the running
+   # Discord may hold an earlier download's DLL open.
+   $outDir = Join-Path $TargetDir "pr\$run"
+   if (-not (Test-Path (Join-Path $outDir "phoenix.dll"))) {
+      gh run download $run --repo $repo -n windows-x86_64-ci -D $outDir
+      if ($LASTEXITCODE -ne 0) { throw "no windows-x86_64-ci artifact in run $run (still building?)" }
+   }
+   Write-Host "PR $Pr at $($head.Substring(0, 8)), CI run $run"
+   Get-Process Discord -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -like "*DiscordPhoenix*" } |
+      Stop-Process -Force
+   Start-Sleep -Milliseconds 500
+   $env:SUNBIRD_DEVTOOLS = "1"
+   & (Join-Path $outDir "phoenix-inject.exe") (Join-Path $outDir "phoenix.dll")
+   exit $LASTEXITCODE
+}
+
 # Desktop Phoenix: build the loader and injector, copy plugins to its home and
 # restart Discord through the injector.
 if ($Desktop) {
@@ -216,7 +246,7 @@ if ($Desktop) {
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord -ErrorAction SilentlyContinue |
+         Get-Process Discord, DiscordDevelopment -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -like "*DiscordPhoenix*" } |
             Stop-Process -Force
          Start-Sleep -Milliseconds 500

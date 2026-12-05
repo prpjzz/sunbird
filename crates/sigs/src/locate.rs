@@ -34,6 +34,8 @@ pub mod forward;
 #[cfg(desktop_locators)]
 pub mod gateway;
 #[cfg(desktop_locators)]
+pub mod gif_picker;
+#[cfg(desktop_locators)]
 pub mod header;
 #[cfg(desktop_locators)]
 pub mod http;
@@ -91,6 +93,10 @@ pub mod gpui;
 pub mod gpui_layout;
 #[cfg(desktop_locators)]
 pub mod mana_theme;
+#[cfg(desktop_locators)]
+mod metallib;
+#[cfg(desktop_locators)]
+pub mod select;
 
 use phoenix_hook::{
    arm64::Insn,
@@ -565,6 +571,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "mana select",
+      families: DESKTOP,
+      run:      |ix| select::select(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "svg builders",
       families: DESKTOP,
       run:      |ix| svg::svg_builders(ix).map(|found| format!("{found:x?}")),
@@ -574,6 +586,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "asset loader",
       families: DESKTOP,
       run:      |ix| svg::asset_load(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "gif picker",
+      families: DESKTOP,
+      run:      |ix| gif_picker::gif_picker(ix).map(|found| format!("{found:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -750,10 +768,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "wheel line height",
       families: DESKTOP,
       run:      |ix| {
-         if ix.image.format == phoenix_hook::image::Format::Elf {
-            wheel::wheel(ix).map(|found| format!("{found:x?}"))
-         } else {
+         if ix.image.format != phoenix_hook::image::Format::Elf {
             Ok(wheel::LINUX_ONLY.to_owned())
+         } else if ix.isa == crate::index::Isa::Aarch64 {
+            Ok(wheel::X86_ONLY.to_owned())
+         } else {
+            wheel::wheel(ix).map(|found| format!("{found:x?}"))
          }
       },
    },
@@ -1349,32 +1369,63 @@ pub const NO_GATE: [u8; 8] = [0x40, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
 /// `mov w0, #0; ret`, an arm64 `bool` function answering false.
 pub const RETURN_FALSE: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6];
 
-/// `client_access::enforced` on arm64, the first call of macOS's access read.
-/// Linux's read does not call it, so there it is found by shape.
+/// `xor eax, eax; ret`, an x86-64 `bool` function answering false.
+pub const X86_RETURN_FALSE: [u8; 3] = [0x31, 0xC0, 0xC3];
+
+/// `client_access::enforced`, which drops every message alert while it is true.
 ///
-/// `push_access` asks it and drops every message alert while it is true. In
-/// a frame it runs `ldr r, [x0]; add x0, r, #state; bl read; ldrb f, [x0,
-/// #flag]; mov o, #1; bic w0, o, f; ret`. Linux outlines the `add` and a `b
-/// read` into a stub reached through a veneer.
+/// On arm64 it is the first call of macOS's access read; Linux's read does not
+/// call it, so there it is found by shape. In a frame it runs `ldr r, [x0];
+/// add x0, r, #state; bl read; ldrb f, [x0, #flag]; mov o, #1; bic w0, o, f;
+/// ret`. Linux outlines the `add` and a `b read` into a stub reached through a
+/// veneer, and macOS 2498 outlines the `ldr` with them.
 pub fn access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const OPEN: usize = 3;
    const MOST: usize = 0x40;
+   #[cfg(desktop_locators)]
+   if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return x86_access_enforced(ix);
+   }
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
    if let Ok(first) = access_gate(ix).and_then(|read| read.call(0))
       && enforced_shape(ix, &first.steps(), this)
    {
       return Ok(first);
    }
-   // `ldr r, [x0]` in the frame's first instructions keeps the scan short.
-   let loads_this =
-      |step: &Step| matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == this);
-   ix.heads(OPEN, |head| head.iter().any(loads_this))
+   // `ldr r, [x0]`, or the call of the stub holding it, in the frame's first
+   // instructions keeps the scan short.
+   let opens = |step: &Step| {
+      matches!(step.op, Op::Call(_))
+         || matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if base == this)
+   };
+   ix.heads(OPEN, |head| head.iter().any(opens))
       .filter(|func| func.size() <= MOST && enforced_shape(ix, &func.steps(), this))
       .one("client_access::enforced")
 }
 
 /// Whether `steps` answer the inverse of a flag of the state `this` leads to.
 fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
+   const STUB: usize = 3;
+   // A stub ending in `b read` is spelled out to read like the inline frame.
+   // Unlike `Func::flat_steps`, a leaf ending in `ret` stays a call: macOS's
+   // read itself is three instructions.
+   let steps = steps
+      .iter()
+      .flat_map(|step| {
+         let Op::Call(stub) = step.op else {
+            return vec![*step];
+         };
+         let mut inner = ix.outlined(stub, STUB).unwrap_or_default();
+         let Some(last) = inner.last_mut() else {
+            return vec![*step];
+         };
+         let Op::Jump(tail) = last.op else {
+            return vec![*step];
+         };
+         last.op = Op::Call(tail);
+         inner
+      })
+      .collect::<Vec<_>>();
    steps.iter().enumerate().any(|(at, load)| {
       let Op::Load {
          reg: state,
@@ -1385,18 +1436,17 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
       else {
          return false;
       };
-      let offsets = |step: &Step| {
-         matches!(step.op, Op::Offset { reg, base, .. } if reg == this && base == state)
-      };
-      let outlined = |stub: usize| {
-         matches!(
-            ix.outlined(stub, 2).as_deref(),
-            Some([add, Step { op: Op::Jump(_), .. }]) if offsets(add)
-         )
-      };
       let rest = match &steps[at + 1..] {
-         [add, Step { op: Op::Call(_), .. }, rest @ ..] if offsets(add) => rest,
-         [Step { op: Op::Call(stub), .. }, rest @ ..] if outlined(*stub) => rest,
+         [
+            Step {
+               op: Op::Offset { reg, base, .. },
+               ..
+            },
+            Step {
+               op: Op::Call(_), ..
+            },
+            rest @ ..,
+         ] if *reg == this && *base == state => rest,
          _ => return false,
       };
       // The frame's `ldp` and the `ret` follow the `bic`.
@@ -1426,16 +1476,9 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
    })
 }
 
-/// Where the runtime makes the `surfaces` notification provider decline.
-///
-/// On System V, `client_access::enforced`'s start, to return false. On Win64,
-/// the `movzx eax, cl` in the predicate's kind mapping after its call to
-/// `enforced`, to zero; the `cmove eax, esi` after it moves an `esi` zeroed on
-/// entry. Build 0.1.0.2383 returns the access kind unmapped instead, so there
-/// it is the 3-byte load of that kind, which the same `xor eax, eax; nop`
-/// skips to leave the unenforced answer set before it.
+/// `client_access::enforced` on x86-64, found by shape.
 #[cfg(desktop_locators)]
-pub fn notification_gate(ix: &Index<'_>) -> Found<usize> {
+fn x86_access_enforced<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const ENFORCED: usize = 9;
    // Linux and Windows open with `push rax`, macOS with `push rbp; mov rbp,
    // rsp`. The `mov eax, state` after that keeps the scan of every function
@@ -1446,34 +1489,18 @@ pub fn notification_gate(ix: &Index<'_>) -> Found<usize> {
          frame => &head[frame..],
       }
    }
-   let crate::index::Isa::X86_64 { win64 } = ix.isa else {
-      return Err("the notification gate is x86-64 code".to_owned());
-   };
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
-   let enforced = ix
-      .heads(3, |head| {
-         matches!(body(ix, head), [
-            Step {
-               op: Op::Imm { reg: 0, .. },
-               ..
-            },
+   ix.heads(3, |head| {
+      matches!(body(ix, head), [
+         Step {
+            op: Op::Imm { reg: 0, .. },
             ..
-         ])
-      })
-      .filter(|func| x86_enforced_shape(ix, body(ix, &func.head(ENFORCED + 2)), this))
-      .one("client_access::enforced")?;
-   if !win64 {
-      return Ok(enforced.start);
-   }
-   let callers = enforced.callers();
-   let steps = callers.iter().map(Func::steps).collect::<Vec<_>>();
-   let mut maps = steps.iter().flat_map(|steps| kind_maps(steps)).collect::<Vec<_>>();
-   // Builds before 2383 also hold an unmapped read in another predicate, so
-   // the read counts only where no mapping is left.
-   if maps.is_empty() {
-      maps = steps.iter().flat_map(|steps| kind_reads(steps, enforced.start)).collect();
-   }
-   crate::one("notification gate", &maps)
+         },
+         ..
+      ])
+   })
+   .filter(|func| x86_enforced_shape(ix, body(ix, &func.head(ENFORCED + 2)), this))
+   .one("client_access::enforced")
 }
 
 /// The length of an x86 `push rbp; mov rbp, rsp` opening `head`, or 0.
@@ -1537,63 +1564,6 @@ fn x86_enforced_shape(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
          && insn.op1_kind() == OpKind::Immediate8
          && insn.immediate8() == 1
    })
-}
-
-/// The 3-byte `movzx eax, cl` of each `cmp al, 1; mov cl, 2; sbb cl, 0;
-/// cmp al, 2; movzx eax, cl; cmove eax, r` in `steps`.
-#[cfg(desktop_locators)]
-fn kind_maps(steps: &[Step]) -> Vec<usize> {
-   use iced_x86::Mnemonic;
-   steps
-      .windows(6)
-      .filter_map(|window| {
-         let [low, two, sbb, high, movzx, cmove] = window else {
-            return None;
-         };
-         let shape = matches!(
-            (low.op, two.op, high.op, movzx.op),
-            (
-               Op::Cmp { reg: 0, value: 1 },
-               Op::Imm { reg: 1, value: 2 },
-               Op::Cmp { reg: 0, value: 2 },
-               Op::Move { dst: 0, src: 1 },
-            )
-         ) && movzx.len == 3
-            && matches!(sbb.native, Native::X86(Mnemonic::Sbb))
-            && matches!(cmove.native, Native::X86(Mnemonic::Cmove));
-         shape.then_some(movzx.at)
-      })
-      .collect()
-}
-
-/// The 3-byte `mov r8, [slot]` of each `call enforced; mov r8, 2; test al, al;
-/// je; ...; call access; mov r8, [slot]` in `steps`: `r8` (callee-saved) holds
-/// 2, the unenforced answer, until the access function's kind replaces it.
-#[cfg(desktop_locators)]
-fn kind_reads(steps: &[Step], enforced: usize) -> Vec<usize> {
-   steps
-      .iter()
-      .enumerate()
-      .filter(|(_, call)| call.op == Op::Call(enforced))
-      .filter_map(|(at, _)| {
-         let after = &steps[at + 1..];
-         let (set, answer) = after.iter().take(3).enumerate().find_map(|(set, step)| {
-            match step.op {
-               Op::Imm { reg, value: 2 } if reg != 0 => Some((set, reg)),
-               _ => None,
-            }
-         })?;
-         let rest = &after[set + 1..];
-         let read = rest.windows(2).position(|pair| {
-            matches!(
-               (pair[0].op, pair[1].op),
-               (Op::Call(_), Op::Load { reg, offset: 0, size: 1, .. }) if reg == answer
-            ) && pair[1].len == 3
-         })? + 1;
-         let kept = rest[..read].iter().all(|step| step.writes & 1 << answer == 0);
-         kept.then_some(rest[read].at)
-      })
-      .collect()
 }
 
 /// `b target` at `site`.

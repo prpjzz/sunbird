@@ -1,6 +1,6 @@
 //! Keyboard shortcuts in Discord's main window for Desktop Phoenix.
 //!
-//! Pressing `Ctrl+Shift+C` while Discord Phoenix is focused opens the Sunbird
+//! Pressing `Ctrl+Shift+X` while Discord Phoenix is focused opens the Sunbird
 //! `DevTools` / Runtime Console without a global hotkey that would steal it
 //! from browsers or editors, and plugin shortcuts (`phoenix.ui.addShortcut`)
 //! come the same way.
@@ -92,7 +92,7 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Whether a key press is Sunbird's: `Ctrl+Shift+C`, a plugin's shortcut, or F1
+/// Whether a key press is Sunbird's: `Ctrl+Shift+X`, or a plugin's shortcut.
 /// while the `no-f1` tweak holds it.
 fn take_key(wparam: usize, lparam: isize) -> bool {
    // Repeats go too, or holding F1 would hand Discord the presses after the
@@ -121,7 +121,7 @@ fn take_key(wparam: usize, lparam: isize) -> bool {
       shift: down(VK_SHIFT),
       alt: down(VK_MENU),
    };
-   if key == b'C' && shortcut.ctrl && shortcut.shift && !shortcut.alt {
+   if key == b'X' && shortcut.ctrl && shortcut.shift && !shortcut.alt {
       crate::open_devtools();
       return true;
    }
@@ -191,13 +191,13 @@ fn hook_window_thread() -> bool {
       thread != 0 && !SetWindowsHookExW(WH_GETMESSAGE, key_hook, ptr::null_mut(), thread).is_null()
    };
    if hooked {
-      log::info!("devtools: Ctrl+Shift+C and plugin shortcuts hooked on Discord's window thread");
+      log::info!("devtools: Ctrl+Shift+X and plugin shortcuts hooked on Discord's window thread");
    }
    hooked
 }
 
 /// Starts a background watcher that hooks Discord's main window thread as
-/// soon as GPUI opens the window, so `Ctrl+Shift+C` works right away.
+/// soon as GPUI opens the window, so `Ctrl+Shift+X` works right away.
 pub fn start_window_hook() {
    if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
       return;
@@ -215,6 +215,6 @@ pub fn start_window_hook() {
             }
             thread::sleep(Duration::from_millis(250));
          }
-         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+C stays off");
+         log::warn!("devtools: Discord's window never appeared, Ctrl+Shift+X stays off");
       });
 }
